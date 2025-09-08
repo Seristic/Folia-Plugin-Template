@@ -1,0 +1,132 @@
+import groovy.json.JsonSlurper
+plugins {
+    id 'java'
+    id("xyz.jpenilla.run-paper") version "2.3.1"
+}
+
+group = findProperty('group') ?: 'com.seristic'
+version = findProperty('version') ?: '0.1'
+
+repositories {
+    mavenCentral()
+    maven {
+        name = "papermc-repo"
+        url = "https://repo.papermc.io/repository/maven-public/"
+    }
+}
+
+dependencies {
+    // Paper API version is controlled via gradle.properties (paperApiVersion)
+    compileOnly("io.papermc.paper:paper-api:${paperApiVersion}")
+}
+
+// --- Folia runner (custom, non-conflicting) ---
+def foliaVersionProp = (findProperty('foliaVersion') ?: '1.21.4').toString()
+def foliaWorkDir = file("${buildDir}/folia")
+
+tasks.register('downloadFoliaServer') {
+    outputs.dir(foliaWorkDir)
+    doLast {
+        foliaWorkDir.mkdirs()
+        def api = new URL("https://api.papermc.io/v2/projects/folia/versions/${foliaVersionProp}")
+        def meta = new JsonSlurper().parse(api)
+        if (!meta?.builds) throw new GradleException("No Folia builds found for ${foliaVersionProp}")
+        def latestBuild = meta.builds.max()
+        def jarName = "folia-${foliaVersionProp}-${latestBuild}.jar"
+        def downloadUrl = new URL("https://api.papermc.io/v2/projects/folia/versions/${foliaVersionProp}/builds/${latestBuild}/downloads/${jarName}")
+        def dest = new File(foliaWorkDir, jarName)
+        if (!dest.exists()) {
+            logger.lifecycle("Downloading Folia ${foliaVersionProp} (build ${latestBuild})...")
+            downloadUrl.withInputStream { i -> dest.withOutputStream { it << i } }
+        } else {
+            logger.lifecycle("Folia server already downloaded: ${dest.name}")
+        }
+        new File(foliaWorkDir, 'server.path').text = dest.absolutePath
+    }
+}
+
+tasks.register('prepareFoliaRun') {
+    dependsOn 'downloadFoliaServer', 'jar'
+    doLast {
+        def runDir = new File(foliaWorkDir, 'run')
+        def pluginsDir = new File(runDir, 'plugins')
+        pluginsDir.mkdirs()
+        new File(runDir, 'eula.txt').text = 'eula=true\n'
+        copy {
+            from tasks.jar.archiveFile.get().asFile
+            into pluginsDir
+        }
+        logger.lifecycle("Copied plugin to ${pluginsDir}")
+    }
+}
+
+// Custom Java task that runs the Folia server
+tasks.register('runFoliaServer') {
+    group = 'run'
+    description = 'Run a Folia server with the built plugin.'
+    dependsOn 'prepareFoliaRun'
+    
+    doLast {
+        def pointer = new File(foliaWorkDir, 'server.path')
+        if (!pointer.exists()) throw new GradleException('Folia server not prepared. Run downloadFoliaServer first.')
+        def serverJar = new File(pointer.text.trim())
+        if (!serverJar.exists()) throw new GradleException("Folia server jar missing: ${serverJar}")
+        
+        def runDir = new File(foliaWorkDir, 'run')
+        
+        def langVer = (findProperty('javaVersion') as String)?.toInteger() ?: 21
+        def javaExec = javaToolchains.launcherFor { 
+            languageVersion = JavaLanguageVersion.of(langVer) 
+        }.get().executablePath.asFile.absolutePath
+        
+        // Build the command for launching Folia
+        def command = [javaExec, '-jar', serverJar.absolutePath, 'nogui']
+        
+        // Log what we're doing
+        logger.lifecycle("Starting Folia ${foliaVersionProp} in ${runDir}")
+        logger.lifecycle("Command: ${command.join(' ')}")
+        
+        // Execute as external process to avoid JavaExec issues
+        exec {
+            workingDir runDir
+            commandLine command
+            // Ensure standard output is visible
+            standardOutput = System.out
+            errorOutput = System.err
+            standardInput = System.in
+        }
+    }
+}
+
+
+def targetJavaVersion = (findProperty('javaVersion') as String)?.toInteger() ?: 21
+java {
+    def javaVersion = JavaVersion.toVersion(targetJavaVersion)
+    sourceCompatibility = javaVersion
+    targetCompatibility = javaVersion
+    if (JavaVersion.current() < javaVersion) {
+        toolchain.languageVersion = JavaLanguageVersion.of(targetJavaVersion)
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+
+    if (targetJavaVersion >= 10 || JavaVersion.current().isJava10Compatible()) {
+        options.release.set(targetJavaVersion)
+    }
+}
+
+processResources {
+    // Expose selected project/gradle.properties values to plugin.yml
+    def props = [
+            version        : project.version,
+            pluginName     : findProperty('pluginName') ?: project.name,
+            pluginMain     : findProperty('pluginMain') ?: '',
+            pluginApiVersion: findProperty('pluginApiVersion') ?: '',
+            pluginLoad     : findProperty('pluginLoad') ?: ''
+    ]
+    inputs.properties props
+    filteringCharset 'UTF-8'
+    filesMatching('plugin.yml') { expand props }
+}

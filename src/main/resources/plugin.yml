@@ -1,0 +1,7 @@
+name: ${name}
+version: ${version}
+main: ${group}.${name}
+api-version: ${minecraftVersion}
+folia-supported: true
+author: YourName
+description: A plugin for both Paper and Folia servers
